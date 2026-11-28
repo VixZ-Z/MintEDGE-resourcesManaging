@@ -168,3 +168,4 @@ cache/
 *.pdf
 tests/
 maps/
+plots/

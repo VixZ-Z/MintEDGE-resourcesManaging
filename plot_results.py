@@ -120,9 +120,14 @@ def per_second(frame: pd.DataFrame, service: str) -> pd.DataFrame:
             power = power + frame[column].fillna(0)
 
     time = frame["time"] if "time" in frame.columns else pd.Series(range(len(frame)))
+    if "active_servers" in frame.columns:
+        servers_on = frame["active_servers"]
+    else:
+        servers_on = pd.Series(float("nan"), index=frame.index)
     return pd.DataFrame(
         {
             "time": time.to_numpy(),
+            "servers_on": servers_on.to_numpy(),
             "requests": requests.to_numpy(),
             "rejected": rejected.to_numpy(),
             "unsatisfied": unsatisfied.to_numpy(),
@@ -165,6 +170,7 @@ def summarize(second: pd.DataFrame) -> dict[str, float]:
         ),
         "energy_wh": energy_j / 3600.0,
         "mean_power_w": float(second["power_w"].mean()),
+        "servers_on": float(second["servers_on"].mean()),
     }
 
 
@@ -249,7 +255,9 @@ def plot_comparison(
         ("delay_s", "Mean delay", 1000.0, "Delay (ms)"),
         ("energy_wh", "Energy", 1.0, "Energy (Wh)"),
     )
-    fig, axes = plt.subplots(1, 4, figsize=(12, 4))
+    if all(pd.notna(summary["servers_on"]) for _, summary in summaries):
+        metrics += (("servers_on", "Servers on (mean)", 1.0, "Servers"),)
+    fig, axes = plt.subplots(1, len(metrics), figsize=(3 * len(metrics), 4))
     x = range(len(labels))
     colors = run_colors(len(labels))
     for ax, (key, title, scale, ylabel) in zip(axes, metrics):
@@ -284,7 +292,7 @@ def plot_comparison(
 def print_summary(summaries: list[tuple[str, dict[str, float]]]) -> None:
     print(
         f"{'run':<20} {'requests':>12} {'rejected':>10} {'missed':>10} "
-        f"{'delay_ms':>10} {'energy_Wh':>10}"
+        f"{'delay_ms':>10} {'energy_Wh':>10} {'servers_on':>11}"
     )
     for label, summary in summaries:
         delay_ms = summary["delay_s"] * 1000.0
@@ -292,7 +300,8 @@ def print_summary(summaries: list[tuple[str, dict[str, float]]]) -> None:
             f"{label:<20} {summary['requests']:12.0f} "
             f"{summary['rejection_rate'] * 100:9.2f}% "
             f"{summary['miss_rate'] * 100:9.2f}% "
-            f"{delay_ms:10.3f} {summary['energy_wh']:10.3f}"
+            f"{delay_ms:10.3f} {summary['energy_wh']:10.3f} "
+            f"{summary['servers_on']:11.1f}"
         )
 
 

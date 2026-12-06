@@ -10,7 +10,7 @@ from simpy.core import Environment
 
 import settings
 from mintedge import (
-    AllocationStrategy,
+    STRATEGIES,
     EnergyMeter,
     IdealPredictor,
     Infrastructure,
@@ -57,7 +57,12 @@ class Orchestrator:
         self.alloc_mat = self.initialize_allocation_matrix()
         self.demand_mat = self.initialize_demand_matrix()
         self.predictor = IdealPredictor(infr, mob_mngr, env)
-        self.alloc_strategy = AllocationStrategy(infr)
+        strategy = getattr(settings, "ALLOCATION_STRATEGY", "greedy")
+        if strategy not in STRATEGIES:
+            raise ValueError(
+                f"Unknown ALLOCATION_STRATEGY '{strategy}'. Choose one of {sorted(STRATEGIES)}."
+            )
+        self.alloc_strategy = STRATEGIES[strategy](infr)
 
         # KPI related
         self.kpis = self._initialize_measurements()
@@ -320,6 +325,11 @@ class Orchestrator:
 
         # Get KPIs from mobility manager
         new_data["active_users"] = self.mobility_manager.get_running_user_count()
+        new_data["active_servers"] = sum(
+            1
+            for bs in self.infr.bss.values()
+            if bs.server is not None and bs.server.is_on
+        )
 
         # Get KPIs from energy meters
         new_data["dynamic_W_servers"] = round(self.em_servers.measurmnts[-1].dynamic, 3)
@@ -398,6 +408,7 @@ class Orchestrator:
             [
                 "time",
                 "active_users",
+                "active_servers",
                 "dynamic_W_servers",
                 "idle_W_servers",
                 "W_links",

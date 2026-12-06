@@ -474,3 +474,192 @@ class AllocationStrategy:
                         alloc_mat[serv.name][dst.name] += remaining / len(services)
 
         return alloc_mat
+
+
+class DeadlinePackingStrategy(AllocationStrategy):
+    __slots__ = ["_ops", "_beta_min", "_link_load", "_opened"]
+
+    def get_allocation(self, demand_matrix: Dict[str, Dict[str, int]]):
+        """Deadline-first packing.
+
+        Services are placed tightest deadline first. The load of each
+        (base station, service) pair goes to servers that can still meet the
+        deadline, filling servers already in use before opening another one.
+        Each service keeps at least the CPU fraction that meets its deadline.
+        Load that cannot meet its deadline anywhere is served best-effort with
+        the capacity left over. Servers that receive no load are switched off.
+
+        Args:
+            demand_matrix (Dict[str, Dict[str, int]]): Demand matrix
+
+        Returns:
+            Dict[str, int]: on/off state of the servers
+            Dict[str, Dict[str, Dict[str, float]]]: Request assignation
+            Dict[str, Dict[str, float]]: Resource allocation in servers
+        """
+        infr = self.infr
+        servers = [bs for bs in infr.bss.values() if bs.server is not None]
+        services = sorted(infr.services.values(), key=lambda s: s.max_delay)
+
+        assig_matrix = defaultdict(
+            lambda: defaultdict(lambda: defaultdict(float))
+        )  # type: Dict[str, Dict[str, Dict[str, float]]]
+        self._ops = {bs.name: defaultdict(float) for bs in servers}
+        self._beta_min = {bs.name: defaultdict(float) for bs in servers}
+        self._link_load = defaultdict(float)
+        self._opened = set()
+
+        leftover = []
+        for serv in services:
+            sources = [
+                src
+                for src in infr.bss.values()
+                if demand_matrix[src.name][serv.name] > 0
+            ]
+            feasible = {
+                src.name: self._feasible_servers(src, serv, servers)
+                for src in sources
+            }
+            # Most constrained sources first, then the heaviest ones.
+            sources.sort(
+                key=lambda s: (
+                    len(feasible[s.name]),
+                    -demand_matrix[s.name][serv.name],
+                )
+            )
+            for src in sources:
+                demand = demand_matrix[src.name][serv.name]
+                left = self._fill(
+                    src, serv, demand, demand, feasible[src.name], assig_matrix
+                )
+                if left > 0:
+                    leftover.append((src, serv, demand, left))
+
+        for src, serv, demand, left in leftover:
+            best_effort = {dst.name: 0.0 for dst in servers}
+            self._fill(src, serv, demand, left, best_effort, assig_matrix)
+
+        server_status = {
+            bs.name: 1 if bs.name in self._opened else 0 for bs in infr.bss.values()
+        }
+        alloc_matrix = self._cpu_shares(servers)
+        return server_status, assig_matrix, alloc_matrix
+
+    def _radio_delay(self, src: BaseStation, serv: Service, bits: int) -> float:
+        """Mean radio delay of the users at src that use serv, as the
+        simulator measures it."""
+        users = [u for u in src.users if u.lmbda.get(serv.name, 0) > 0]
+        if not users:
+            return src.get_delay(bits)
+        return sum(src.get_delay(u, bits) for u in users) / len(users)
+
+    def _feasible_servers(
+        self, src: BaseStation, serv: Service, servers: List[BaseStation]
+    ) -> Dict[str, float]:
+        """Servers that can meet the deadline of serv for requests from src,
+        with the minimum CPU fraction each one needs."""
+        radio = self._radio_delay(src, serv, serv.input_size) + self._radio_delay(
+            src, serv, serv.output_size
+        )
+        feasible = {}
+        for dst in servers:
+            transport = (
+                radio
+                + self.infr.get_path_delay(src, dst, serv)
+                + self.infr.get_path_out_delay(dst, src, serv)
+            )
+            slack = serv.max_delay - transport
+            if slack <= 0:
+                continue
+            beta_min = serv.workload / (slack * dst.server.max_cap)
+            if beta_min <= 1:
+                feasible[dst.name] = beta_min
+        return feasible
+
+    def _fill(
+        self,
+        src: BaseStation,
+        serv: Service,
+        demand: float,
+        left: float,
+        candidates: Dict[str, float],
+        assig_matrix: Dict[str, Dict[str, Dict[str, float]]],
+    ) -> float:
+        """Places up to `left` requests from src on the candidate servers and
+        returns how many did not fit."""
+        infr = self.infr
+
+        def order(name: str):
+            if name in self._opened:
+                group = 0
+            elif infr.bss[name].server.is_on:
+                group = 1
+            else:
+                group = 2
+            path = infr.paths[(src.name, name)]
+            return (group, infr.get_path_sigma(path), len(path))
+
+        bits = serv.input_size + serv.output_size
+        for name in sorted(candidates, key=order):
+            if left <= 0:
+                break
+            dst = infr.bss[name]
+            beta_min = max(candidates[name], self._beta_min[name][serv.name])
+            take = min(left, self._room(src, dst, serv, beta_min))
+            if take <= 0:
+                continue
+
+            assig_matrix[src.name][serv.name][name] += take / demand
+            self._ops[name][serv.name] += take * serv.workload
+            self._beta_min[name][serv.name] = beta_min
+            for link in infr.paths[(src.name, name)]:
+                self._link_load[link] += take * bits
+            self._opened.add(name)
+            left -= take
+        return left
+
+    def _room(
+        self, src: BaseStation, dst: BaseStation, serv: Service, beta_min: float
+    ) -> int:
+        """Requests of serv from src that still fit on dst without breaking
+        the CPU fraction reserved for the other services or the backhaul."""
+        cap = dst.server.max_cap
+        others = sum(
+            max(self._beta_min[dst.name][s], self._ops[dst.name][s] / cap)
+            for s in self.infr.services
+            if s != serv.name
+        )
+        budget = 1 - others
+        if beta_min > budget:
+            return 0
+        room = (budget * cap - self._ops[dst.name][serv.name]) / serv.workload
+
+        bits = serv.input_size + serv.output_size
+        for link in self.infr.paths[(src.name, dst.name)]:
+            room = min(room, (link.capacity - self._link_load[link]) / bits)
+        return max(0, math.floor(room))
+
+    def _cpu_shares(self, servers: List[BaseStation]) -> Dict[str, Dict[str, float]]:
+        """CPU fraction of each service on each server. Every service gets
+        max(deadline minimum, its load); idle CPU is shared out in the same
+        proportions."""
+        alloc_matrix = defaultdict(
+            lambda: defaultdict(float)
+        )  # type: Dict[str, Dict[str, float]]
+        for dst in servers:
+            cap = dst.server.max_cap
+            shares = {
+                s: max(self._beta_min[dst.name][s], ops / cap)
+                for s, ops in self._ops[dst.name].items()
+                if ops > 0
+            }
+            total = sum(shares.values())
+            for s, share in shares.items():
+                alloc_matrix[s][dst.name] = share / total
+        return alloc_matrix
+
+
+STRATEGIES = {
+    "greedy": AllocationStrategy,
+    "deadline": DeadlinePackingStrategy,
+}

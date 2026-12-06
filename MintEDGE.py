@@ -3,6 +3,7 @@ import sys
 import time
 
 import mintedge
+import settings
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -14,9 +15,29 @@ if __name__ == "__main__":
         "--seed", required=True, help="seed for the random generator"
     )
     parser.add_argument("--output", required=True, help="output file path")
+    parser.add_argument(
+        "--strategy",
+        choices=sorted(mintedge.STRATEGIES),
+        help="allocation strategy (overrides ALLOCATION_STRATEGY in settings.py)",
+    )
+    parser.add_argument(
+        "--cars", type=int, help="overrides NUMBER_OF_CARS in settings.py"
+    )
+    parser.add_argument(
+        "--server-share",
+        type=float,
+        help="overrides SHARE_OF_SERVERS in settings.py",
+    )
 
     args = sys.argv[1:]
     args = parser.parse_args(args)
+
+    if args.strategy is not None:
+        settings.ALLOCATION_STRATEGY = args.strategy
+    if args.cars is not None:
+        settings.NUMBER_OF_CARS = args.cars
+    if args.server_share is not None:
+        settings.SHARE_OF_SERVERS = args.server_share
 
     sim_time = int(args.simulation_time)
     output = args.output

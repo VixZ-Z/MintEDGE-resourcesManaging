@@ -4,6 +4,8 @@ from mintedge import Service
 
 
 """SIMULATION"""
+# "greedy" (closest server, all servers on) or "deadline" (deadline-first packing)
+ALLOCATION_STRATEGY = "greedy"
 USE_PREDICTOR = False
 MEASUREMENT_INTERVAL = 1  # seconds
 ORCHESTRATOR_INTERVAL = 60  # how often the orchestrator updates the allocation
